@@ -101,6 +101,14 @@ fn should_use_streaming_overlay(style: OverlayStyle, is_streaming: bool) -> bool
     style == OverlayStyle::Live && is_streaming
 }
 
+fn openrouter_reasoning_effort(model: &str) -> &str {
+    if model == "openai/gpt-oss-20b" {
+        "low"
+    } else {
+        "none"
+    }
+}
+
 async fn post_process_transcription(settings: &AppSettings, transcription: &str) -> Option<String> {
     if is_blank_transcription(transcription) {
         debug!("Post-processing skipped because the transcription is empty");
@@ -168,16 +176,27 @@ async fn post_process_transcription(settings: &AppSettings, transcription: &str)
         .cloned()
         .unwrap_or_default();
 
-    // Disable reasoning for providers where post-processing rarely benefits from it.
+    if api_key.trim().is_empty()
+        && provider.id != "custom"
+        && provider.id != APPLE_INTELLIGENCE_PROVIDER_ID
+    {
+        debug!(
+            "Post-processing skipped because provider '{}' has no API key",
+            provider.id
+        );
+        return None;
+    }
+
+    // Minimize reasoning for providers where post-processing rarely benefits from it.
     // - custom: top-level reasoning_effort (works for local OpenAI-compat servers)
-    // - openrouter: nested reasoning object; exclude:true also keeps reasoning text
-    //   out of the response so it can't pollute structured-output JSON parsing
+    // - openrouter: GPT-OSS rejects "none", so use its lowest supported effort;
+    //   exclude:true also keeps reasoning text out of structured-output JSON
     let (reasoning_effort, reasoning) = match provider.id.as_str() {
         "custom" => (Some("none".to_string()), None),
         "openrouter" => (
             None,
             Some(crate::llm_client::ReasoningConfig {
-                effort: Some("none".to_string()),
+                effort: Some(openrouter_reasoning_effort(&model).to_string()),
                 exclude: Some(true),
             }),
         ),
@@ -301,15 +320,14 @@ async fn post_process_transcription(settings: &AppSettings, transcription: &str)
         }
     }
 
-    // Legacy mode: Replace ${output} variable in the prompt with the actual text
-    let processed_prompt = prompt.replace("${output}", transcription);
-    debug!("Processed prompt length: {} chars", processed_prompt.len());
-
-    match crate::llm_client::send_chat_completion(
+    // Plain-text mode for providers without structured output support.
+    match crate::llm_client::send_chat_completion_with_schema(
         &provider,
         api_key,
         &model,
-        processed_prompt,
+        transcription.to_string(),
+        Some(build_system_prompt(&prompt)),
+        None,
         reasoning_effort,
         reasoning,
     )
@@ -644,7 +662,7 @@ impl ShortcutAction for TranscribeAction {
         play_feedback_sound(app, SoundType::Stop);
 
         let binding_id = binding_id.to_string(); // Clone binding_id for the async task
-        let post_process = self.post_process;
+        let post_process = self.post_process || get_settings(app).post_process_enabled;
         let cancel_generation = rm.cancel_generation();
 
         tauri::async_runtime::spawn(async move {
@@ -927,7 +945,10 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
 
 #[cfg(test)]
 mod tests {
-    use super::{complete_unless_cancelled, is_blank_transcription, should_use_streaming_overlay};
+    use super::{
+        build_system_prompt, complete_unless_cancelled, is_blank_transcription,
+        openrouter_reasoning_effort, should_use_streaming_overlay,
+    };
     use crate::settings::OverlayStyle;
     use std::future;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -982,5 +1003,18 @@ mod tests {
         assert!(!should_use_streaming_overlay(OverlayStyle::Live, false));
         assert!(!should_use_streaming_overlay(OverlayStyle::Minimal, true));
         assert!(!should_use_streaming_overlay(OverlayStyle::None, true));
+    }
+
+    #[test]
+    fn gpt_oss_uses_supported_openrouter_reasoning_effort() {
+        assert_eq!(openrouter_reasoning_effort("openai/gpt-oss-20b"), "low");
+        assert_eq!(openrouter_reasoning_effort("other/model"), "none");
+    }
+
+    #[test]
+    fn system_prompt_keeps_rules_separate_from_transcript() {
+        let prompt = build_system_prompt("Edit this:\n<transcript>${output}</transcript>");
+        assert_eq!(prompt, "Edit this:\n<transcript></transcript>");
+        assert!(!prompt.contains("${output}"));
     }
 }
